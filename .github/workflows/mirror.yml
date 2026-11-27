@@ -1,0 +1,68 @@
+name: Mirror ZenzaWatch releases
+
+# Mirrors ButaMonky/ZenzaWatch GitHub Releases (latest only) into this
+# repository, rewriting @updateURL/@downloadURL in the userscripts so
+# update checks follow Releases instead of the develop branch.
+
+on:
+  schedule:
+    - cron: "17 3 * * *" # daily 03:17 UTC (12:17 JST)
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  UPSTREAM: ButaMonky/ZenzaWatch
+  ASSETS: "ZenzaWatch-dev.user.js MylistPocket.user.js ZenzaBlogPartsButton.user.js"
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Get upstream latest release tag
+        id: upstream
+        run: |
+          tag="$(curl -fsSL "https://api.github.com/repos/${UPSTREAM}/releases/latest" | jq -r .tag_name)"
+          if [ -z "$tag" ] || [ "$tag" = "null" ]; then
+            echo "could not determine upstream tag" >&2; exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "upstream latest: $tag"
+
+      - name: Get mirror latest release tag
+        id: mirror
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="$(gh release view --json tagName -q .tagName 2>/dev/null || echo none)"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "mirror latest: $tag"
+
+      - name: Stop if already mirrored
+        if: steps.upstream.outputs.tag == steps.mirror.outputs.tag
+        run: echo "Already mirrored (${{ steps.upstream.outputs.tag }}); nothing to do."
+
+      - name: Download, rewrite and publish
+        if: steps.upstream.outputs.tag != steps.mirror.outputs.tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.upstream.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          for f in $ASSETS; do
+            curl -fsSL -o "dist/$f" "https://github.com/${UPSTREAM}/releases/download/${TAG}/$f"
+          done
+          python3 scripts/rewrite_urls.py dist/*
+          # Verification: rewritten URL present, upstream develop URL gone.
+          for f in dist/*; do
+            grep -q "zenzawatch-release-mirror/releases/latest/download/$(basename "$f")" "$f"
+            ! grep -q "ButaMonky/ZenzaWatch/raw/develop" "$f"
+          done
+          gh release create "$TAG" dist/* \
+            --title "$TAG" \
+            --notes "Mirror of ${UPSTREAM} release ${TAG}. Userscripts are identical to the upstream release assets except @updateURL/@downloadURL, which point to this repository so updates follow GitHub Releases only."
+          echo "published mirror release $TAG"
