@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ZenzaWatch ループ再生 音声復帰
 // @namespace    https://www.nicovideo.jp/
-// @version      1.4.0
+// @version      1.4.1
 // @description  ZenzaWatchでループ（リピート）再生を長時間続けると、巻き戻しのタイミングで音声だけ戻らなくなることがある問題への外付け対策。巻き戻し後の音声再供給が本当に止まった場合だけ、巻き戻し位置への再シークで音声フラグメントの再取得を促します。
 // @author       yama
 // @match        https://www.nicovideo.jp/watch/*
@@ -58,6 +58,15 @@
      *   ・すべての介入はコンソールに
      *     [zenza-loop-audio-fix] 接頭辞付きで記録する。
      *
+     * v1.4.1 の変更（判定ロジックは v1.4.0 のまま）:
+     *   ZenzaWatch の動画要素は Shadow DOM の中にあるため、
+     *   通常の document.querySelectorAll('video') では届かず、
+     *   環境によっては公式プレイヤー側の video 要素を掴んで
+     *   肝心の ZenzaWatch 本体を見張れないことが分かった
+     *   （2026-11-27 サーバー側テストで実測）。
+     *   findMainVideo を Shadow DOM の内側まで探索する形にし、
+     *   同じ長さの候補が複数あるときは再生中のものを優先する。
+     *
      * ZenzaWatch本体には一切手を入れない外付けスクリプト。
      * 状態は window.__zenzaLoopAudioFix でも参照できる
      * （動作確認用）。
@@ -99,7 +108,7 @@
 
     // ---- 公開状態（動作確認用） ----
     const stats = {
-        version: '1.4.0',
+        version: '1.4.1',
         debug: {}, // 直近tickの判定スナップショット（診断用）
         bound: false,
         wraps: 0,
@@ -145,14 +154,28 @@
         });
     }
 
-    function findMainVideo() {
-        // blob:(MSE) の video のうち、最も長いものを本編とみなす
-        let best = null;
-        document.querySelectorAll('video').forEach((v) => {
-            const src = v.currentSrc || v.src || '';
-            if (!src.startsWith('blob:')) return;
-            if (!best || (v.duration || 0) > (best.duration || 0)) best = v;
+    function collectVideos(root, out) {
+        // Shadow DOM の内側まで再帰的に video 要素を集める
+        root.querySelectorAll('video').forEach((v) => out.push(v));
+        root.querySelectorAll('*').forEach((el) => {
+            if (el.shadowRoot) collectVideos(el.shadowRoot, out);
         });
+        return out;
+    }
+
+    function findMainVideo() {
+        // blob:(MSE) の video のうち本編とみなせるものを選ぶ。
+        // ZenzaWatch 本体の video は Shadow DOM 内にあり、表側には
+        // 公式プレイヤーの video が残ることがあるため、内側まで探す。
+        // 優先順位: 再生中のものを最優先し、次に最も長いもの。
+        let best = null;
+        let bestScore = -1;
+        for (const v of collectVideos(document, [])) {
+            const src = v.currentSrc || v.src || '';
+            if (!src.startsWith('blob:')) continue;
+            const score = (v.paused ? 0 : 1e9) + (v.duration || 0);
+            if (score > bestScore) { best = v; bestScore = score; }
+        }
         return best;
     }
 
@@ -261,6 +284,7 @@
         dbg.at = now; dbg.t = +t.toFixed(2); dbg.dur = +dur.toFixed(2);
         dbg.loop = !!v.loop; dbg.isMSE = isMSE; dbg.eligible = eligible;
         dbg.paused = v.paused; dbg.seeking = v.seeking; dbg.rs = v.readyState;
+        dbg.inShadow = (typeof ShadowRoot !== 'undefined') && (v.getRootNode() instanceof ShadowRoot);
         dbg.wrapAge = G.wrapAt ? now - G.wrapAt : null;
         if (!eligible) { G.stallSince = 0; dbg.exit = 'not-eligible'; return; }
         if (!G.wrapAt || now - G.wrapAt > WRAP_WINDOW_MS) { G.stallSince = 0; dbg.exit = 'outside-window'; return; }
