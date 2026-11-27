@@ -1,10 +1,39 @@
 // ==UserScript==
 // @name         ZenzaWatch ループ再生 音声復帰
 // @namespace    https://www.nicovideo.jp/
-// @version      1.4.1
+// @version      1.4.2
 // @description  ZenzaWatchでループ（リピート）再生を長時間続けると、巻き戻しのタイミングで音声だけ戻らなくなることがある問題への外付け対策。巻き戻し後の音声再供給が本当に止まった場合だけ、巻き戻し位置への再シークで音声フラグメントの再取得を促します。
 // @author       yama
-// @match        https://www.nicovideo.jp/watch/*
+// @match        *://www.nicovideo.jp/*
+// @match        *://ext.nicovideo.jp/
+// @match        *://ext.nicovideo.jp/#*
+// @match        *://blog.nicovideo.jp/*
+// @match        *://ch.nicovideo.jp/*
+// @match        *://com.nicovideo.jp/*
+// @match        *://commons.nicovideo.jp/*
+// @match        *://dic.nicovideo.jp/*
+// @match        *://ex.nicovideo.jp/*
+// @match        *://info.nicovideo.jp/*
+// @match        *://search.nicovideo.jp/*
+// @match        *://uad.nicovideo.jp/*
+// @match        *://snapshot.search.nicovideo.jp/*
+// @match        *://*.nicovideo.jp/smile*
+// @match        *://site.nicovideo.jp/*
+// @match        *://anime.nicovideo.jp/*
+// @match        https://www.upload.nicovideo.jp/niconico-garage/video/*
+// @match        https://www.google.co.jp/search*
+// @match        https://www.google.com/search*
+// @match        https://*.bing.com/search*
+// @match        https://feedly.com/*
+// @match        https://ext.nicovideo.jp/api/getthumbinfo/*
+// @exclude      *://ads.nicovideo.jp/*
+// @exclude      *://www.nicovideo.jp/watch/*?edit=*
+// @exclude      *://www.nicovideo.jp/watch/*?*zenza_official=1*
+// @exclude      *://ch.nicovideo.jp/tool/*
+// @exclude      *://flapi.nicovideo.jp/*
+// @exclude      *://dic.nicovideo.jp/p/*
+// @exclude      *://ext.nicovideo.jp/thumb/*
+// @exclude      *://ext.nicovideo.jp/thumb_channel/*
 // @updateURL    https://raw.githubusercontent.com/TobuHituzi/zenzawatch-release-mirror/main/extras/zenza-loop-audio-fix.user.js
 // @downloadURL  https://raw.githubusercontent.com/TobuHituzi/zenzawatch-release-mirror/main/extras/zenza-loop-audio-fix.user.js
 // @run-at       document-end
@@ -58,6 +87,15 @@
      *   ・すべての介入はコンソールに
      *     [zenza-loop-audio-fix] 接頭辞付きで記録する。
      *
+     * v1.4.2 の変更（判定ロジックは v1.4.0 のまま）:
+     *   ZenzaWatch は watch ページ以外（検索結果・マイリスト・
+     *   チャンネル等）でもその場で動画を再生できるため、
+     *   @match を watch だけに絞ると、ZenzaWatch が再生して
+     *   いるのにこのスクリプトが存在しないページができてしまう。
+     *   対象範囲を ZenzaWatch 本体の @match/@exclude に合わせた。
+     *   このスクリプトの相手はあくまで ZenzaWatch 本体の
+     *   プレイヤーであり、公式プレイヤーは対象ではない。
+     *
      * v1.4.1 の変更（判定ロジックは v1.4.0 のまま）:
      *   ZenzaWatch の動画要素は Shadow DOM の中にあるため、
      *   通常の document.querySelectorAll('video') では届かず、
@@ -108,7 +146,7 @@
 
     // ---- 公開状態（動作確認用） ----
     const stats = {
-        version: '1.4.1',
+        version: '1.4.2',
         debug: {}, // 直近tickの判定スナップショット（診断用）
         bound: false,
         wraps: 0,
