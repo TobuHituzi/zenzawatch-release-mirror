@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         ZenzaWatch ループ再生 音声復帰
 // @namespace    https://www.nicovideo.jp/
-// @version      1.3.0
-// @description  ZenzaWatchでループ（リピート）再生を長時間続けると、巻き戻しのタイミングで音声だけ戻らなくなることがある問題への外付け対策。巻き戻し直後の音声詰まりを検知したら、ごく小さなシークで音声フラグメントの再取得を促します。
+// @version      1.4.0
+// @description  ZenzaWatchでループ（リピート）再生を長時間続けると、巻き戻しのタイミングで音声だけ戻らなくなることがある問題への外付け対策。巻き戻し後の音声再供給が本当に止まった場合だけ、巻き戻し位置への再シークで音声フラグメントの再取得を促します。
 // @author       yama
 // @match        https://www.nicovideo.jp/watch/*
 // @updateURL    https://raw.githubusercontent.com/TobuHituzi/zenzawatch-release-mirror/main/extras/zenza-loop-audio-fix.user.js
@@ -31,24 +31,32 @@
      *   シークが「音声だけ再取得」経路を踏み直すためと
      *   考えられる。
      *
-     * このスクリプトの動き:
-     *   ・ZenzaWatchの <video> (blob: = MSE再生) を監視する
-     *   ・ループの巻き戻し（wrap）を検知する。ZenzaWatchが
-     *     video要素を作り直す場合があるため、状態は要素に
-     *     紐付けずグローバルに持ち、要素の差し替えを跨いでも
-     *     wrapを検知できるようにしている
-     *   ・巻き戻し直後の短い観察窓の中で
-     *     「再生中なのに再生位置が進まない／バッファが
-     *     再生位置をカバーしていない」状態が続いたら、
-     *     音声詰まりとみなして現在位置+0.1秒への
-     *     マイクロシーク（nudge）を実行し、再取得を促す
+     * v1.4.0 の方針（v1.3.0 の反省から全面改訂）:
+     *   v1.3.0 は「バッファの隙間にいて再生位置が少し止まる」
+     *   だけで介入していたため、巻き戻し直後の正常な音声
+     *   再取得の最中にも誤ってシークしてしまい、先頭の
+     *   数秒が無音になる・音がずれる副作用が実機で出た。
+     *   v1.4.0 では以下に限定する:
+     *   ・巻き戻し直後のグレース期間（6秒）は一切評価しない
+     *     （正常な再取得が終わるのを待つ）
+     *   ・介入条件は全部そろったときだけ:
+     *       - 再生位置が5秒以上まったく進んでいない
+     *       - 巻き戻し以降、音声フラグメントの新規取得が
+     *         1件も起きていない（＝再供給が本当に止まっている）
+     *       - バッファが再生位置をカバーしていないか、
+     *         readyState が低い
+     *     この状態がさらに3秒続いたら初めて介入する
+     *   ・回復の手は「前に飛ばすシーク」をやめ、
+     *     巻き戻し直後の位置へ戻す再シーク（1回目）と、
+     *     一時停止→同じ位置へ再シーク→再生（2回目）にする。
+     *     再生位置を前へ進めないので、内容の欠落や
+     *     映像とのずれを起こしにくい。
      *   ・介入は1回の巻き戻しにつき最大2回まで、
      *     クールダウン付き。ユーザーが自分でシークした
-     *     直後や、一時停止中・シークバー操作中は介入しない
-     *   ・ループOFF、MSEでない再生（プログレッシブ等）、
-     *     短い動画では何もしない
+     *     直後や、一時停止中は介入しない。
+     *   ・ループOFF、MSEでない再生、短い動画では何もしない。
      *   ・すべての介入はコンソールに
-     *     [zenza-loop-audio-fix] 接頭辞付きで記録する
+     *     [zenza-loop-audio-fix] 接頭辞付きで記録する。
      *
      * ZenzaWatch本体には一切手を入れない外付けスクリプト。
      * 状態は window.__zenzaLoopAudioFix でも参照できる
@@ -58,14 +66,15 @@
     const LOG_PREFIX = '[zenza-loop-audio-fix]';
 
     // ---- 調整パラメータ ----
-    const POLL_MS = 500;              // 状態ポーリング間隔
-    const WRAP_WINDOW_MS = 20000;     // 巻き戻し後の観察窓
-    const STALL_SUSTAIN_MS = 2000;    // 詰まりがこの時間続いたら介入
-    const MAX_NUDGES_PER_WRAP = 2;    // 1回の巻き戻しあたりの介入上限
-    const NUDGE_COOLDOWN_MS = 5000;   // 介入の最小間隔
+    const POLL_MS = 500;               // 状態ポーリング間隔
+    const GRACE_MS = 6000;             // 巻き戻し直後は評価しない期間
+    const WRAP_WINDOW_MS = 30000;      // 巻き戻し後の観察窓
+    const FREEZE_MS = 5000;            // 再生位置がこの時間進まなければ「凍結」
+    const STALL_SUSTAIN_MS = 3000;     // 詰まり条件がこの時間続いたら介入
+    const MAX_NUDGES_PER_WRAP = 2;     // 1回の巻き戻しあたりの介入上限
+    const NUDGE_COOLDOWN_MS = 8000;    // 介入の最小間隔
     const USER_SEEK_SUPPRESS_MS = 10000; // ユーザー操作後の介入抑制
-    const MIN_DURATION_SEC = 30;      // これより短い動画は対象外
-    const NUDGE_OFFSETS = [0.1, 0.5]; // 1回目/2回目のシーク量(秒)
+    const MIN_DURATION_SEC = 30;       // これより短い動画は対象外
 
     function log(...args) {
         console.log(LOG_PREFIX, ...args);
@@ -85,11 +94,12 @@
                 }
             }
         }).observe({ type: 'resource', buffered: true });
-    } catch (e) { /* Resource Timing が使えない環境では件数条件を省略 */ }
+    } catch (e) { /* Resource Timing が使えない環境では .cmfa 条件を必須にできないため、その場合は介入しない */ }
+    const hasCmfaSignal = () => audioRes.count > 0 || audioRes.lastAt > 0;
 
     // ---- 公開状態（動作確認用） ----
     const stats = {
-        version: '1.3.0',
+        version: '1.4.0',
         debug: {}, // 直近tickの判定スナップショット（診断用）
         bound: false,
         wraps: 0,
@@ -110,6 +120,7 @@
         prevT: 0,              // 前回サンプルの再生位置
         prevDur: 0,            // 前回サンプルの動画長
         wrapAt: 0,             // 最後にwrapを検知した時刻
+        wrapToT: 0,            // wrap直後の再生位置（≒先頭）
         cmfaAtWrap: 0,         // wrap時点の.cmfa件数
         nudgesThisWrap: 0,
         lastNudgeAt: 0,
@@ -118,7 +129,7 @@
         lastAdvanceT: 0,
         ownSeekUntil: 0,       // 自分のnudgeによるシーク中（この時刻まで）
         lastUserActionAt: 0,   // ユーザーのシーク/操作の時刻
-        waitingSinceWrap: false, // wrap後に waiting/stalled が出たか
+        graceLogged: false,    // このwrapで正常回復ログを出したか
     };
 
     const listened = new WeakSet();
@@ -128,20 +139,10 @@
         v.addEventListener('pointerdown', () => { G.lastUserActionAt = Date.now(); });
         v.addEventListener('seeking', () => {
             // ユーザーのシークとみなすのは「1.5秒を超えるジャンプ」だけ。
-            // プレイヤー内部の詰まり回復シーク（微小な前進）まで
-            // ユーザー操作として扱うと、抑制が更新され続けて
-            // 永遠に介入できなくなるため。
             if (Date.now() <= G.ownSeekUntil) return;
             const delta = Math.abs((v.currentTime || 0) - G.prevT);
             if (delta > 1.5) G.lastUserActionAt = Date.now();
         });
-        const onWait = () => {
-            if (G.wrapAt && Date.now() - G.wrapAt < WRAP_WINDOW_MS) {
-                G.waitingSinceWrap = true;
-            }
-        };
-        v.addEventListener('waiting', onWait);
-        v.addEventListener('stalled', onWait);
     }
 
     function findMainVideo() {
@@ -157,10 +158,11 @@
 
     function registerWrap(now, fromT, toT, fromDur) {
         G.wrapAt = now;
+        G.wrapToT = toT;
         G.cmfaAtWrap = audioRes.count;
         G.nudgesThisWrap = 0;
         G.stallSince = 0;
-        G.waitingSinceWrap = false;
+        G.graceLogged = false;
         G.lastAdvanceT = toT;
         G.lastAdvanceWall = now;
         stats.wraps++;
@@ -186,6 +188,40 @@
         return null;
     }
 
+    function doNudge(v, now, t, reason, cmfaDelta) {
+        const kind = G.nudgesThisWrap === 0 ? 'reseek-head' : 'pause-reseek-play';
+        const target = G.wrapToT;
+        G.ownSeekUntil = now + 2000;
+        G.lastNudgeAt = now;
+        G.nudgesThisWrap++;
+        stats.nudges++;
+        stats.lastNudgeAt = now;
+        log(`nudge実行 #${stats.nudges} (wrap #${stats.wraps}, このwrapで${G.nudgesThisWrap}回目)`, {
+            kind, reason,
+            from: +t.toFixed(2), to: +target.toFixed(2),
+            readyState: v.readyState,
+            cmfaSinceWrap: cmfaDelta,
+        });
+        record('nudge', { kind, reason, from: +t.toFixed(2), to: +target.toFixed(2), cmfaSinceWrap: cmfaDelta });
+        try {
+            if (kind === 'reseek-head') {
+                v.currentTime = target;
+            } else {
+                v.pause();
+                setTimeout(() => {
+                    try {
+                        v.currentTime = target;
+                        const p = v.play();
+                        if (p && p.catch) p.catch(() => { /* 自動再生ブロック時は次の操作に任せる */ });
+                    } catch (e) { log('nudge失敗(2回目)', e); }
+                }, 400);
+            }
+        } catch (e) { log('nudge失敗', e); }
+        G.stallSince = 0;
+        G.lastAdvanceT = target;
+        G.lastAdvanceWall = now;
+    }
+
     function tick() {
         const now = Date.now();
         const v = findMainVideo();
@@ -209,12 +245,6 @@
         }
 
         // --- wrap（巻き戻し）検知 ---
-        // 終端近く → 先頭近くへのジャンプ。要素が作り直された
-        // 場合は「前回は終端近く・今回は先頭」でも検知する。
-        // ユーザーシークでも形だけは似るが、その場合は
-        // 直後の介入抑制が効く。wrap直後に先頭データ待ちで
-        // 一時停止する環境でも取りこぼさないよう、paused中でも
-        // 登録だけは行う（介入の可否は後段で判定する）。
         const isMSE = ((v.currentSrc || v.src || '').startsWith('blob:'));
         const eligible = isMSE && v.loop && (dur >= MIN_DURATION_SEC || G.prevDur >= MIN_DURATION_SEC);
         if (eligible && !v.ended && G.prevDur > 0) {
@@ -235,37 +265,46 @@
         if (!eligible) { G.stallSince = 0; dbg.exit = 'not-eligible'; return; }
         if (!G.wrapAt || now - G.wrapAt > WRAP_WINDOW_MS) { G.stallSince = 0; dbg.exit = 'outside-window'; return; }
 
-        // --- 音声詰まりの兆候を評価 ---
-        // seeking中でも評価する。巻き戻し直後のシークは「先頭の
-        // データが届かない」ことで完了せず、seeking=true のまま
-        // 固着するのが詰まりの一形態だからである（実測で確認）。
-        // 通常のシークはすぐ完了し、ユーザーのシークは直後の
-        // 抑制で除外されるため、誤介入にはつながらない。
-        if (v.paused || v.ended) { G.stallSince = 0; dbg.exit = 'paused-or-ended'; return; }
-        dbg.seekingStuck = v.seeking;
-
-        const ahead = bufferedAhead(v);
-        const frozenMs = now - G.lastAdvanceWall; // 再生位置が止まってからの時間
-        dbg.ahead = ahead === null ? null : +ahead.toFixed(2);
-        dbg.frozenMs = frozenMs;
-        const inGap = ahead === null;               // バッファのギャップ上にいる
-        const starved = ahead !== null && ahead <= 0.25; // バッファ残量ほぼゼロ
+        const wrapAge = now - G.wrapAt;
         const cmfaDelta = audioRes.count - G.cmfaAtWrap;
+        dbg.cmfaDelta = cmfaDelta;
 
-        let reason = null;
-        if ((inGap || starved) && frozenMs >= 300) {
-            reason = inGap ? 'buffer-gap' : 'buffer-starved';
-        } else if (frozenMs >= STALL_SUSTAIN_MS && v.readyState <= 2 &&
-                   (G.waitingSinceWrap || cmfaDelta === 0)) {
-            reason = 'playhead-frozen';
+        // --- グレース期間：正常な再取得を見守るだけ ---
+        if (wrapAge < GRACE_MS) {
+            G.stallSince = 0;
+            dbg.exit = 'grace';
+            // 先頭が再生され始め、音声取得も走っていれば正常回復として記録
+            if (!G.graceLogged && t > G.wrapToT + 1 && cmfaDelta > 0) {
+                G.graceLogged = true;
+                log(`wrap #${stats.wraps} は自力で回復しました（介入なし）`, { cmfaSinceWrap: cmfaDelta });
+                record('grace-recovered', { cmfaSinceWrap: cmfaDelta });
+            }
+            return;
         }
 
-        dbg.reason = reason; dbg.cmfaDelta = cmfaDelta;
-        dbg.waitingSinceWrap = G.waitingSinceWrap;
-        if (!reason) { G.stallSince = 0; dbg.exit = 'no-reason'; return; }
+        if (v.paused || v.ended) { G.stallSince = 0; dbg.exit = 'paused-or-ended'; return; }
+
+        // --- 音声詰まりの兆候を評価（厳格版：全部そろったときだけ） ---
+        const ahead = bufferedAhead(v);
+        const frozenMs = now - G.lastAdvanceWall;
+        dbg.ahead = ahead === null ? null : +ahead.toFixed(2);
+        dbg.frozenMs = frozenMs;
+        const inGap = ahead === null;
+        const starved = ahead !== null && ahead <= 0.25;
+        // .cmfa の観測自体ができない環境では「再供給停止」を断定できないため介入しない
+        const noAudioSupply = hasCmfaSignal() && cmfaDelta === 0;
+
+        const stalled =
+            frozenMs >= FREEZE_MS &&
+            noAudioSupply &&
+            (inGap || starved || v.readyState <= 2);
+
+        dbg.stalled = stalled;
+        dbg.noAudioSupply = noAudioSupply;
+        if (!stalled) { G.stallSince = 0; dbg.exit = 'not-stalled'; return; }
         if (!G.stallSince) { G.stallSince = now; dbg.exit = 'stall-start'; return; }
         dbg.stallAge = now - G.stallSince;
-        if (now - G.stallSince < STALL_SUSTAIN_MS) { dbg.exit = 'sustaining'; return; } // 継続を確認してから
+        if (now - G.stallSince < STALL_SUSTAIN_MS) { dbg.exit = 'sustaining'; return; }
 
         // --- ガードレール ---
         dbg.suppressLeft = Math.max(0, USER_SEEK_SUPPRESS_MS - (now - G.lastUserActionAt));
@@ -276,32 +315,7 @@
         if (document.hidden) { dbg.exit = 'hidden'; return; }
         dbg.exit = 'nudged';
 
-        // --- nudge（マイクロシーク） ---
-        const offset = NUDGE_OFFSETS[Math.min(G.nudgesThisWrap, NUDGE_OFFSETS.length - 1)];
-        let target = t + offset;
-        const durNow = dur || G.prevDur;
-        if (target > durNow - 0.5) target = Math.max(0, durNow - 0.5);
-        if (Math.abs(target - t) < 0.01) target = t + 0.25;
-
-        G.ownSeekUntil = now + 1500;
-        G.lastNudgeAt = now;
-        G.nudgesThisWrap++;
-        stats.nudges++;
-        stats.lastNudgeAt = now;
-        log(`nudge実行 #${stats.nudges} (wrap #${stats.wraps}, このwrapで${G.nudgesThisWrap}回目)`, {
-            reason,
-            from: +t.toFixed(2), to: +target.toFixed(2),
-            ahead: ahead === null ? null : +ahead.toFixed(2),
-            readyState: v.readyState,
-            cmfaSinceWrap: cmfaDelta,
-            waitingSinceWrap: G.waitingSinceWrap,
-        });
-        record('nudge', { reason, from: +t.toFixed(2), to: +target.toFixed(2), cmfaSinceWrap: cmfaDelta });
-        try { v.currentTime = target; } catch (e) { log('nudge失敗', e); }
-        G.stallSince = 0;
-        // nudge後に再生位置が動き出すよう lastAdvance をリセット
-        G.lastAdvanceT = target;
-        G.lastAdvanceWall = now;
+        doNudge(v, now, t, 'audio-resupply-stopped', cmfaDelta);
     }
 
     setInterval(tick, POLL_MS);
